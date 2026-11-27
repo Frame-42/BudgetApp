@@ -208,11 +208,9 @@ the stale id is dropped on the next save.
 Two consequences worth knowing before changing this. The money leaves the month
 it actually left the account, which is the point but is also why account
 balances still come out right: `balancesByAccount` sums every part whatever its
-date, and the parts sum to the original. And the CSV export writes the parts as
-twelve independent rows, so a file that leaves and comes back is twelve
-transactions rather than one split — the money round-trips, the grouping does
-not. Fixing that means a new column, which `export/csv.ts` says is exactly what
-turns the export from a backup into a report; leave it.
+date, and the parts sum to the original. And the CSV export still writes the
+parts as twelve rows, but each carries `split_id`/`split_index`, which the
+importer reads back into one group under the file's own id.
 
 **A recurring expense is a schedule that books its own occurrences.** Add's
 "Advanced" pill reveals a Date card, the split stepper and a Repeats card; picking a cadence
@@ -402,8 +400,16 @@ work is ahead.
 
 **The export is the importer's format, and that is load-bearing.** `src/export/csv.ts`
 writes exactly the columns `src/import/plan.ts` reads — `datetime, amount, name,
-category, note, transaction_id` — so a file that leaves round-trips into the same
-transactions. Two importer rules exist only to close that loop: a `category`
+category, note, transaction_id`, then the grouping: `split_id, split_index` and
+`repeat_id, repeat, repeat_from, repeat_next, repeat_amount, repeat_months` — so
+a file that leaves round-trips into the same transactions, splits and schedules.
+The schedule is written onto every occurrence (any one row that makes it back is
+enough), a blank `repeat_next` means stopped, and `commitImport` creates a
+schedule only if no row with that id exists here, stopped ones included, so an
+old export never restarts what was stopped since. It then runs
+`bookDueRecurring`, since the next date may have passed while the file sat in
+Files. A split group of one exports as no split. A bank file has none of these
+columns and imports exactly as before. Two importer rules exist only to close that loop: a `category`
 column naming a category the app has is honoured, and an explicit `note` column
 beats the one derived from `original_amount`. Adding a column the importer
 ignores makes the export a report rather than a backup; don't.

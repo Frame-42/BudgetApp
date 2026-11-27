@@ -179,6 +179,9 @@ describe('the import cutoff choice', () => {
     duplicateOf: null,
     skip: false,
     decided: false,
+    splitId: null,
+    splitIndex: null,
+    recurring: null,
     ...overrides,
   });
   const plan = (rows: ImportRow[], latestImportedAt: number | null): ImportPlan => ({
