@@ -1,0 +1,7 @@
+{
+  "name": "icloud-sync",
+  "version": "0.1.0",
+  "description": "CloudKit private-database bridge for Budget's sync engine",
+  "main": "index.ts",
+  "private": true
+}

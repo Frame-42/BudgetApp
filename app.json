@@ -30,6 +30,10 @@
             ]
           }
         }
+      },
+      "entitlements": {
+        "com.apple.developer.icloud-container-identifiers": ["iCloud.com.framefr.budget"],
+        "com.apple.developer.icloud-services": ["CloudKit"]
       }
     },
     "android": {
