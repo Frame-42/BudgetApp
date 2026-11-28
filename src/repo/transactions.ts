@@ -3,6 +3,8 @@ import type { TransactionRow } from '../db/types';
 import { insertRow, listAlive, softDeleteRow, updateRow } from './crud';
 
 export type NewTransaction = {
+  /** Only a restore names one: a typed row comes back under the id it left with. */
+  id?: string;
   account_id: string;
   category_id: string | null;
   merchant: string;

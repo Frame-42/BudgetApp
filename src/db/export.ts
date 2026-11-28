@@ -35,6 +35,7 @@ export async function loadExportRows(db: SQLiteDatabase): Promise<ExportRow[]> {
     category: row.category,
     note: row.note,
     transactionId: row.external_id ?? row.id,
+    typed: row.external_id === null,
   }));
 }
 

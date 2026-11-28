@@ -402,15 +402,29 @@ work is ahead.
 
 **The export is the importer's format, and that is load-bearing.** `src/export/csv.ts`
 writes exactly the columns `src/import/plan.ts` reads — `datetime, amount, name,
-category, note, transaction_id` — so a file that leaves round-trips into the same
-transactions. Two importer rules exist only to close that loop: a `category`
+category, note, transaction_id, entered` — so a file that leaves round-trips into
+the same transactions. Two importer rules exist only to close that loop: a `category`
 column naming a category the app has is honoured, and an explicit `note` column
 beats the one derived from `original_amount`. Adding a column the importer
 ignores makes the export a report rather than a backup; don't.
 
 `transaction_id` is `external_id ?? id`, so hand-entered rows carry the app's own
 row id rather than leaving the importer's required column blank — which is what
-makes re-importing an export idempotent. `datetime` is local ISO with the offset
+makes re-importing an export idempotent. `entered` (`typed` | `imported`) says
+which of the two it is, and the importer needs that. A `typed` row is restored under
+that id as its *own* row id, with no `external_id`, and skipped if any row,
+deleted or not, already has the id. Restoring it with the id as `external_id`
+instead (as before `entered` existed) made every restored row look like a bank
+import. The fuzzy duplicate check only compares against typed rows, so it
+went blind, and "just what's new" lost track of where the bank's last import
+ended.
+
+That cutoff (`ImportPlan.latestImportedAt`) is read off the file's own
+overlap: the latest date among this file's rows already present by id. It used
+to be the database's latest row with an `external_id`, which a restore pushed
+past the whole bank file (future split parts included), so the choice never
+appeared. A file restored from an export written before `entered` existed still
+files its typed rows as imported. Nothing can tell them apart afterwards. `datetime` is local ISO with the offset
 (`time.ts`'s `isoLocal`), never `toISOString()`: a 00:30 purchase in Zurich has a
 UTC date of the day before, and off-by-one dates in a budget app are worse than
 no export. Amounts are decimal euros in the file and cents everywhere else.

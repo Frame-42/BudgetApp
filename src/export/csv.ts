@@ -28,7 +28,7 @@ export const toCsv = (columns: string[], rows: string[][]): string =>
  * uses it to recognise a row it has already seen, which is what makes importing
  * this file twice safe.
  */
-export const EXPORT_COLUMNS = ['datetime', 'amount', 'name', 'category', 'note', 'transaction_id'];
+export const EXPORT_COLUMNS = ['datetime', 'amount', 'name', 'category', 'note', 'transaction_id', 'entered'];
 
 export type ExportRow = {
   occurredAt: number;
@@ -43,6 +43,14 @@ export type ExportRow = {
    * required column being blank for everything typed by hand.
    */
   transactionId: string;
+  /**
+   * Typed into the app rather than imported from a bank. Written as `entered`
+   * (`typed` or `imported`) because `transaction_id` alone can't say which: a
+   * hand-typed row carries the app's own id there. Without it a restore files
+   * every row as a bank import, so the importer's duplicate check, which only
+   * looks at typed rows, and its "last import" date both stop working.
+   */
+  typed: boolean;
 };
 
 export function transactionsToCsv(rows: ExportRow[]): string {
@@ -57,6 +65,7 @@ export function transactionsToCsv(rows: ExportRow[]): string {
       row.category ?? '',
       row.note ?? '',
       row.transactionId,
+      row.typed ? 'typed' : 'imported',
     ]),
   );
 }

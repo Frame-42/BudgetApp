@@ -31,7 +31,14 @@ export function looksLikeImportableCsv(text: string): boolean {
 const FUZZY_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 
 export type ImportRow = {
+  /** The file's `transaction_id`: the row's identity within this plan. */
   externalId: string;
+  /**
+   * A row our own export marked `typed`. It is restored as a hand-typed row
+   * under `externalId` as its own id, with no `external_id`, so the duplicate
+   * check and the last-import date keep treating it as typed.
+   */
+  typed: boolean;
   merchant: string;
   key: string;
   amountCents: number;
@@ -61,10 +68,17 @@ export type ImportPlan = {
   /** SAVEBACK investment contributions, which are not spending. */
   ignoredSaveback: number;
   /**
-   * The latest date anything was actually imported to, or null on a first
-   * import. Read off the existing rows rather than kept in `sync_meta`: it is
-   * a fact about the transactions already in the database, and deriving it
-   * is what stops it drifting from them.
+   * How far this file's previous import reached: the latest date among the
+   * file's own rows that are already in the database by id. Null when the file
+   * overlaps nothing.
+   *
+   * Read off the overlap rather than off the database's latest imported row.
+   * That one counts every row with an `external_id`, and restoring our own
+   * export gives every row one, hand-typed rows and future split parts
+   * included. After a restore it sat past the whole bank file, so the
+   * choice never appeared, and "just what's new" would have skipped real
+   * bank rows had it appeared. A row that never came from this bank can't be
+   * in this file's overlap.
    */
   latestImportedAt: number | null;
 };
@@ -220,13 +234,27 @@ export async function buildImportPlan(db: SQLiteDatabase, text: string): Promise
   const records = parseCsv(text, REQUIRED);
   if (records.length === 0) throw new CsvError('That file has no transactions in it.');
 
-  const [categories, memory, existing] = await Promise.all([
+  const [categories, memory, existing, everything] = await Promise.all([
     listCategories(db),
     merchantMemory(db),
-    db.getAllAsync<{ external_id: string | null; merchant: string; amount_cents: number; occurred_at: number }>(
-      'SELECT external_id, merchant, amount_cents, occurred_at FROM transactions WHERE deleted_at IS NULL',
+    db.getAllAsync<{
+      external_id: string | null;
+      merchant: string;
+      amount_cents: number;
+      occurred_at: number;
+      id?: string;
+      deleted_at?: number | null;
+    }>(
+      // Deleted rows too, only for their ids (below).
+      'SELECT external_id, merchant, amount_cents, occurred_at, id, deleted_at FROM transactions',
     ),
-  ]);
+  ]).then(([categories, memory, all]) => [categories, memory, all.filter((row) => row.deleted_at == null), all] as const);
+
+  /* Every row id, deleted ones included: a typed row from our own export whose
+     id is here was restored already, or was restored and then deleted, which
+     a re-import must not undo. Either way it is skipped, and that is what
+     makes restoring the same file twice harmless. */
+  const rowIds = new Set(everything.map((row) => row.id).filter(Boolean) as string[]);
 
   const byName = new Map(categories.map((category) => [category.name, category.id]));
   // 'Misc' was called 'Other' until migration v6, and a backup exported before
@@ -235,17 +263,13 @@ export async function buildImportPlan(db: SQLiteDatabase, text: string): Promise
   if (misc && !byName.has('Other')) byName.set('Other', misc);
   const imported = new Set(existing.map((row) => row.external_id).filter(Boolean) as string[]);
   const handEntered = existing.filter((row) => row.external_id === null);
-  const latestImportedAt = existing.reduce<number | null>(
-    (latest, row) =>
-      row.external_id !== null && (latest === null || row.occurred_at > latest) ? row.occurred_at : latest,
-    null,
-  );
 
   const rows: ImportRow[] = [];
   const seen = new Set<string>();
   let ignoredIncoming = 0;
   let alreadyPresent = 0;
   let ignoredSaveback = 0;
+  let latestImportedAt: number | null = null;
 
   // A SAVEBACK reward doesn't stay cash: a savings-plan BUY of the same fund,
   // for the same amount, follows within a few days to actually invest it. That
@@ -296,9 +320,16 @@ export async function buildImportPlan(db: SQLiteDatabase, text: string): Promise
     }
 
     const externalId = record.transaction_id;
+    const typed = record.entered === 'typed';
     // Both against the database and within this file: an export can repeat.
-    if (imported.has(externalId) || seen.has(externalId)) {
+    // A typed row is known by its own id, not by a bank's.
+    if (imported.has(externalId) || seen.has(externalId) || (typed && rowIds.has(externalId))) {
       alreadyPresent++;
+      // Only the database's copy marks where the last import reached; a line
+      // repeated within this file says nothing about earlier imports.
+      if (imported.has(externalId) && Number.isFinite(occurredAt)) {
+        latestImportedAt = latestImportedAt === null ? occurredAt : Math.max(latestImportedAt, occurredAt);
+      }
       continue;
     }
     seen.add(externalId);
@@ -346,6 +377,7 @@ export async function buildImportPlan(db: SQLiteDatabase, text: string): Promise
 
     rows.push({
       externalId,
+      typed,
       merchant,
       key,
       amountCents,

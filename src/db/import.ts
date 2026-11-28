@@ -28,7 +28,10 @@ export async function commitImport(
         amount_cents: row.amountCents,
         occurred_at: row.occurredAt,
         note: row.note,
-        external_id: row.externalId,
+        /* A typed row from our own export comes back as typed: its own id, no
+           bank id. Carrying the id as `external_id` instead made every
+           restored row look imported (see `ImportRow.typed`). */
+        ...(row.typed ? { id: row.externalId, external_id: null } : { external_id: row.externalId }),
       });
     }
   });
