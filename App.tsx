@@ -88,6 +88,12 @@ function Phone() {
     loadSampleData,
     copySampleBankExport,
     setAppearance,
+    sync,
+    turnOnSync,
+    replaceWithICloud,
+    turnOffSync,
+    syncNow,
+    restoreFromICloud,
   } = useBudget();
   const [tab, setTab] = useState(0);
   /* Spend's list is filtered and paged, so it keeps its own state and its own
@@ -145,7 +151,11 @@ function Phone() {
   if (!data.onboarded) {
     return (
       <Background>
-        <OnboardingScreen categories={data.add.categories} onComplete={completeOnboarding} />
+        <OnboardingScreen
+          categories={data.add.categories}
+          onComplete={completeOnboarding}
+          onRestore={sync.available ? restoreFromICloud : undefined}
+        />
       </Background>
     );
   }
@@ -275,6 +285,11 @@ function Phone() {
       onCopySampleImport={copySampleBankExport}
       openedFile={opened.file}
       onOpenedFileDone={() => opened.file && opened.done(opened.file)}
+      sync={sync}
+      onTurnOnSync={turnOnSync}
+      onReplaceWithICloud={replaceWithICloud}
+      onTurnOffSync={turnOffSync}
+      onSyncNow={syncNow}
     />,
   ];
 

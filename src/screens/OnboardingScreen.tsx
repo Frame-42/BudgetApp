@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -71,8 +73,14 @@ function Arrow() {
 export function OnboardingScreen({
   categories,
   onComplete,
+  onRestore,
 }: {
   categories: { id: string; name: string }[];
+  /**
+   * Adopts a budget already in iCloud instead of onboarding a second time.
+   * Absent where there is no CloudKit bridge (Expo Go), and the link with it.
+   */
+  onRestore?: () => Promise<boolean>;
   onComplete: (input: {
     name: string;
     employment: string;
@@ -100,6 +108,24 @@ export function OnboardingScreen({
   const perDayCents = Math.round(budgetCents / daysInMonth(Date.now()));
 
   const kept = categories.filter((cat) => picked.has(cat.id));
+
+  const [restoring, setRestoring] = useState(false);
+  const restore = async () => {
+    if (!onRestore || restoring) return;
+    tapSelect();
+    setRestoring(true);
+    try {
+      /* On success the gate opens and this screen unmounts; only "nothing
+         there" and a failure come back here to say so. */
+      if (!(await onRestore())) {
+        Alert.alert('Nothing in iCloud yet', 'No budget has been synced to this iCloud account.');
+      }
+    } catch (problem) {
+      Alert.alert('Couldn’t restore', problem instanceof Error ? problem.message : 'iCloud could not be reached.');
+    } finally {
+      setRestoring(false);
+    }
+  };
 
   const go = (next: number) => {
     morph();
@@ -406,6 +432,20 @@ export function OnboardingScreen({
           </T>
           <Arrow />
         </Pressable>
+        {step === 0 && onRestore ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Restore from iCloud"
+            onPress={restore}
+            hitSlop={10}
+            style={({ pressed }) => [styles.restore, pressed && { opacity: 0.6 }]}
+          >
+            {restoring ? <ActivityIndicator size="small" color={fg(0.5)} /> : null}
+            <T size={12.5} alpha={0.6}>
+              {restoring ? 'Restoring from iCloud…' : 'Already use Budget? Restore from iCloud'}
+            </T>
+          </Pressable>
+        ) : null}
         <T size={11} lineHeight={11 * 1.4} alpha={0.3} style={{ textAlign: 'center' }}>
           {FOOTNOTES[step]}
         </T>
@@ -524,6 +564,7 @@ const useStyles = makeStyles(({ color, w }) => ({
     gap: 14,
     backgroundColor: color.scrim,
   },
+  restore: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   cta: {
     height: 52,
     borderRadius: radius.pill,

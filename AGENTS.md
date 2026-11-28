@@ -36,7 +36,10 @@ deployment target to 16.4, and `npm run ios` is `expo run:ios`. So a package
 needing a custom native module is no longer fatal.
 
 It is still not free. Every dependency currently in `package.json` ships inside
-Expo Go, which is what keeps `npx expo start` working as a no-build loop; the
+Expo Go, which is what keeps `npx expo start` working as a no-build loop. The
+one native module of our own, `modules/icloud-sync`, is loaded with
+`requireOptionalNativeModule` and is null in Expo Go, so it costs that loop
+nothing but sync itself; the
 first package that doesn't ship there costs everyone a native build on every
 clone. Weigh that before adding one, and prefer `npx expo install` over
 `npm install` so versions match the SDK.
@@ -74,7 +77,8 @@ type was silently missing from the first build because of this.
 | `src/export/` | CSV writing: `csv.ts` (the serializer), `share.ts` (file + share sheet) |
 | `src/state/BudgetProvider.tsx` | Opens the DB, recomputes on every change |
 | `src/devtools/` | `DevToolsContext.tsx` (the runtime on/off flag), `DevToolsPanel.tsx` (the dev-only actions card), `sampleBankExport.ts` (the test bench's bank file) |
-| `src/sync/` | The `SyncEngine` interface and its no-op default |
+| `src/sync/` | The `SyncEngine` interface, `cloudkit.ts` (the iCloud engine), `apply.ts` (conflict rules), `run.ts` (the cycle, turning it on, restoring), `outbox.ts` |
+| `modules/icloud-sync/` | A local Expo module: the Swift CloudKit bridge, and `index.ts`, which is null where it isn't compiled in |
 | `src/format.ts`, `src/time.ts` | Money and date formatting |
 
 ## Rules that are easy to get wrong
@@ -286,8 +290,58 @@ must stay that way. A stored balance is the hardest field to reconcile between
 devices.
 
 **The outbox is trigger-fed.** Don't insert into it by hand; the triggers in
-migration v1 cover insert/update/delete on every synced table. It grows until a
-real sync engine calls `acknowledge()`.
+migration v1 cover insert/update/delete on every synced table. It grows until
+the iCloud sync pushes it and calls `acknowledge()`, so with sync off it keeps
+everything for the day it is turned on.
+
+**iCloud sync is CloudKit, one record per row, and the device settles every
+conflict.** `modules/icloud-sync` is a local Expo module — Swift against the
+private database, one custom zone (`Budget`) for its change tokens, container
+`iCloud.com.framefr.budget`. A record's type is the table, its name the row id,
+and its `payload` the row as JSON, so a new column needs no CloudKit schema
+change. The bridge knows nothing about budgets; everything that does is in
+`src/sync/`, testable without a device. Rules:
+
+- **A cycle is pull, book, push** (`syncNow`), on launch, on every foreground,
+  and two seconds after a local write. Booking sits in the middle so a schedule
+  another device already booked arrives before this one books it too. Offline,
+  the cycle fails and the provider books anyway.
+- **Last write wins on `updated_at`**, in `apply.ts`, with ties broken by the
+  serialised row so every device picks the same one. Pushing uses CloudKit's
+  `.allKeys` overwrite, which is safe only because a push always follows a pull.
+- **A pull must not echo.** Applying remote rows fires the outbox triggers like
+  any write, so `applyRemote` trims the outbox back to its high-water mark inside
+  the same exclusive transaction. Without that, every pull pushes itself back.
+- **Natural keys have exactly one winner.** Budgets (month + category) and
+  settings (key) are UNIQUE, soft-deleted rows included, and an occurrence
+  (`recurring_id` + date + part) booked on two offline devices is one payment.
+  The loser is hard-deleted locally *and* deleted from CloudKit, so the other
+  devices drop it on their next pull. Occurrences compare by `split_id ?? id`, so a
+  booking's parts win or lose as one group. A CloudKit deletion is the only
+  thing that ever arrives without a row: soft deletes travel as upserts with
+  `deleted_at` set.
+- **Two devices' budgets are never merged.** Each seeds its own categories and
+  Checking account under fresh ids, so a merge would list everything twice.
+  Turning sync on against an iCloud account that already has rows answers
+  `'remoteHasData'`, and the You screen asks whether to replace this phone's data
+  with iCloud's (`adoptRemote`). Onboarding's welcome step offers the same as
+  "Restore from iCloud", which also sets `onboarded_at`. A device that has synced
+  before keeps its cursor through "Turn off", so turning it back on resumes and
+  merges, since the ids are shared by then.
+- **`zoneGone`** (the user deleted the app's iCloud data) makes this device the
+  copy iCloud starts again from; **`tokenExpired`** re-pulls from scratch, which
+  last-write-wins makes harmless.
+- **Sync state is local**: `icloud_enabled` and `icloud_cursor` live in
+  `sync_meta`, so "Reset to first run" turns sync off.
+
+Not done yet: no CloudKit subscription, so another device's edit shows up on the
+next foreground rather than live; and no account-change handling, so signing
+into a different Apple ID keeps syncing to the new account from the old
+cursor. Before a TestFlight or App Store build, the record types have to be
+deployed from Development to Production in the CloudKit Console. Development
+creates them on first save. iCloud needs a paid developer team, because a personal
+team cannot sign the entitlement. Expo Go has no module, so the iCloud row and
+the restore link simply don't appear there.
 
 **Schema changes append a migration.** Never edit a shipped entry in
 `MIGRATIONS` — devices have already run it. `PRAGMA user_version` tracks position.
