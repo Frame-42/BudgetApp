@@ -367,8 +367,8 @@ export function BudgetProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   /**
-   * No explicit `load()` afterwards: this writes only transactions, so the
-   * change listener picks it up — unlike the flows that write `sync_meta`,
+   * No explicit `load()` afterwards: this writes only transactions and
+   * restored schedules, so the change listener picks it up — unlike the flows that write `sync_meta`,
    * which SQLite's listener does not report.
    */
   const runImport = useCallback(async (plan: ImportPlan) => {

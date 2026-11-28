@@ -6,6 +6,8 @@
  * and the insert.
  */
 import type { SQLiteDatabase } from 'expo-sqlite';
+import type { Cadence } from '../db/types';
+import { clampMonths } from '../db/split';
 import { listCategories } from '../repo/categories';
 import { CsvError, parseCsv } from './csv';
 import { categoryForMcc, isSavebackInvestment, isSecuritiesPurchase, merchantKey, merchantName } from './rules';
@@ -57,7 +59,67 @@ export type ImportRow = {
    * asking about a row the user already dismissed.
    */
   decided: boolean;
+  /**
+   * The group this row was a part of in our own export. Kept as the file's id
+   * rather than a fresh one, so a later export that grew the group lands its
+   * new parts in the same one. Null for a bank's file, which has no such thing.
+   */
+  splitId: string | null;
+  splitIndex: number | null;
+  /** The schedule this row was an occurrence of, as our own export described it. */
+  recurring: ImportSchedule | null;
 };
+
+/** A schedule as the file describes it; `commitImport` creates it if it is new. */
+export type ImportSchedule = {
+  id: string;
+  cadence: Cadence;
+  anchorAt: number;
+  /** Null when the schedule had been stopped. */
+  nextDueAt: number | null;
+  amountCents: number;
+  splitMonths: number;
+};
+
+const CADENCES: readonly string[] = ['week', 'month', 'year'] satisfies Cadence[];
+
+/**
+ * The split columns, or null when they are absent or unreadable. A broken pair
+ * only costs the grouping: the row itself still imports as an ordinary one.
+ */
+function readSplit(record: Record<string, string>): { splitId: string | null; splitIndex: number | null } {
+  const id = record.split_id ?? '';
+  const index = Number(record.split_index);
+  return id !== '' && record.split_index !== '' && Number.isInteger(index) && index >= 0
+    ? { splitId: id, splitIndex: index }
+    : { splitId: null, splitIndex: null };
+}
+
+/** The schedule columns, or null unless every one a schedule needs is readable. */
+function readSchedule(record: Record<string, string>): ImportSchedule | null {
+  const id = record.repeat_id ?? '';
+  const cadence = record.repeat ?? '';
+  const anchorAt = Date.parse(record.repeat_from ?? '');
+  const amountCents = Math.round(Number.parseFloat(record.repeat_amount ?? '') * 100);
+  if (id === '' || !CADENCES.includes(cadence) || !Number.isFinite(anchorAt)) return null;
+  if (!Number.isFinite(amountCents) || amountCents === 0) return null;
+
+  // Blank is the file's word for "stopped"; anything else has to be a date, or
+  // a schedule that was running would come back as one that never books again.
+  const next = record.repeat_next ?? '';
+  const nextDueAt = next === '' ? null : Date.parse(next);
+  if (nextDueAt !== null && !Number.isFinite(nextDueAt)) return null;
+
+  const months = Number.parseInt(record.repeat_months ?? '', 10);
+  return {
+    id,
+    cadence: cadence as Cadence,
+    anchorAt,
+    nextDueAt,
+    amountCents,
+    splitMonths: Number.isFinite(months) ? clampMonths(months) : 1,
+  };
+}
 
 export type ImportPlan = {
   rows: ImportRow[];
@@ -390,6 +452,8 @@ export async function buildImportPlan(db: SQLiteDatabase, text: string): Promise
       // default, and it is one tap to keep.
       skip: match !== undefined,
       decided: false,
+      ...readSplit(record),
+      recurring: readSchedule(record),
     });
   }
 

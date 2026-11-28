@@ -5,6 +5,7 @@
  * not a backup, it is a report. Every column here is a column `import/plan.ts`
  * looks at, so a file that leaves round-trips into the same transactions.
  */
+import type { Cadence } from '../db/types';
 import { isoLocal } from '../time';
 
 /** RFC4180's line ending. `splitRows` accepts either, but this is the standard. */
@@ -28,7 +29,30 @@ export const toCsv = (columns: string[], rows: string[][]): string =>
  * uses it to recognise a row it has already seen, which is what makes importing
  * this file twice safe.
  */
-export const EXPORT_COLUMNS = ['datetime', 'amount', 'name', 'category', 'note', 'transaction_id', 'entered'];
+export const EXPORT_COLUMNS = [
+  'datetime',
+  'amount',
+  'name',
+  'category',
+  'note',
+  'transaction_id',
+  'entered',
+  /*
+   * The grouping the rows above lose on their own. Every part of a split and
+   * every occurrence of a schedule is still its own row — the money is right
+   * without these — but without them a restore is N unrelated transactions
+   * and a schedule that has stopped booking. `import/plan.ts` reads all of
+   * them back; a bank's file simply doesn't have them.
+   */
+  'split_id',
+  'split_index',
+  'repeat_id',
+  'repeat',
+  'repeat_from',
+  'repeat_next',
+  'repeat_amount',
+  'repeat_months',
+];
 
 export type ExportRow = {
   occurredAt: number;
@@ -51,21 +75,52 @@ export type ExportRow = {
    * looks at typed rows, and its "last import" date both stop working.
    */
   typed: boolean;
+  /** Set only on a part of a group of two or more; a group of one is no split. */
+  split: { id: string; index: number } | null;
+  /** The schedule this row is an occurrence of, stopped or not. */
+  repeat: ExportSchedule | null;
 };
+
+/**
+ * Written onto every occurrence rather than once per schedule, because the file
+ * has no other place to put it — and repeating it means any one row that makes
+ * it back in is enough to restore the schedule.
+ */
+export type ExportSchedule = {
+  id: string;
+  cadence: Cadence;
+  /** The first occurrence, which every later one is measured from. */
+  anchorAt: number;
+  /** Null once stopped: a blank `repeat_next` is how the file says so. */
+  nextDueAt: number | null;
+  /** Signed: the whole occurrence, before spreading. */
+  amountCents: number;
+  splitMonths: number;
+};
+
+/** Decimal euros, signed, because that is what the importer parses. */
+const euros = (cents: number): string => (cents / 100).toFixed(2);
 
 export function transactionsToCsv(rows: ExportRow[]): string {
   return toCsv(
     EXPORT_COLUMNS,
     rows.map((row) => [
       isoLocal(row.occurredAt),
-      // Decimal euros, signed, because that is what the importer parses. Cents
-      // are the storage format, not the interchange one.
-      (row.amountCents / 100).toFixed(2),
+      // Cents are the storage format, not the interchange one.
+      euros(row.amountCents),
       row.merchant,
       row.category ?? '',
       row.note ?? '',
       row.transactionId,
       row.typed ? 'typed' : 'imported',
+      row.split?.id ?? '',
+      row.split ? String(row.split.index) : '',
+      row.repeat?.id ?? '',
+      row.repeat?.cadence ?? '',
+      row.repeat ? isoLocal(row.repeat.anchorAt) : '',
+      row.repeat?.nextDueAt != null ? isoLocal(row.repeat.nextDueAt) : '',
+      row.repeat ? euros(row.repeat.amountCents) : '',
+      row.repeat ? String(row.repeat.splitMonths) : '',
     ]),
   );
 }
