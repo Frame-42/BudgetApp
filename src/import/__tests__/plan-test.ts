@@ -9,7 +9,7 @@ import {
 } from '../plan';
 
 /** A fake db returning the given already-imported rows for `buildImportPlan`'s existing-rows query. */
-function fakeDb(existing: { external_id: string | null; merchant: string; amount_cents: number; occurred_at: number }[]) {
+function fakeDb(existing: { external_id: string | null; merchant: string; amount_cents: number; occurred_at: number; id?: string; deleted_at?: number | null }[]) {
   const getAllAsync = jest.fn(async (source: string): Promise<unknown[]> => {
     if (source.includes('FROM categories')) return [];
     if (source.includes('GROUP BY merchant, category_id')) return [];
@@ -151,18 +151,81 @@ describe('buildImportPlan', () => {
     expect(plan.latestImportedAt).toBeNull();
   });
 
-  it('is the latest date among previously *imported* rows, ignoring hand-entered ones', async () => {
+  it('is the latest date among this file\'s rows that were already imported', async () => {
     const db = fakeDb([
       { external_id: 'old', merchant: 'Shop', amount_cents: -100, occurred_at: 1000 },
       { external_id: 'newer', merchant: 'Shop', amount_cents: -100, occurred_at: 5000 },
-      // Typed by hand, dated after every import — should not move the cutoff.
-      { external_id: null, merchant: 'Cash', amount_cents: -100, occurred_at: 9000 },
     ]);
-    const csv = ['datetime,amount,name,transaction_id', '2026-09-01T10:00:00+02:00,-5.00,Shop,fresh'].join('\n');
+    const csv = [
+      'datetime,amount,name,transaction_id',
+      '2026-09-01T10:00:00+02:00,-5.00,Shop,old',
+      '2026-09-03T10:00:00+02:00,-5.00,Shop,newer',
+      '2026-09-05T10:00:00+02:00,-5.00,Shop,fresh',
+    ].join('\n');
 
     const plan = await buildImportPlan(db, csv);
 
-    expect(plan.latestImportedAt).toBe(5000);
+    expect(plan.latestImportedAt).toBe(Date.parse('2026-09-03T10:00:00+02:00'));
+  });
+
+  it('is not moved by restored rows that never came from this bank', async () => {
+    // What restoring our own export leaves: every row carries an id, hand-typed
+    // ones and a split part dated next month included.
+    const db = fakeDb([
+      { external_id: 'bank-1', merchant: 'Shop', amount_cents: -100, occurred_at: Date.parse('2026-09-02T10:00:00+02:00') },
+      { external_id: 'app-row', merchant: 'Cash', amount_cents: -100, occurred_at: Date.parse('2026-09-20T10:00:00+02:00') },
+      { external_id: 'app-part', merchant: 'Laptop', amount_cents: -100, occurred_at: Date.parse('2026-10-01T00:00:00+02:00') },
+    ]);
+    const csv = [
+      'datetime,amount,name,transaction_id',
+      '2026-09-02T10:00:00+02:00,-5.00,Shop,bank-1',
+      '2026-09-10T10:00:00+02:00,-5.00,Shop,bank-2',
+      '2026-09-25T10:00:00+02:00,-5.00,Shop,bank-3',
+    ].join('\n');
+
+    const plan = await buildImportPlan(db, csv);
+
+    expect(plan.latestImportedAt).toBe(Date.parse('2026-09-02T10:00:00+02:00'));
+    expect(plan.rows.map((row) => row.externalId)).toEqual(['bank-2', 'bank-3']);
+  });
+});
+
+describe('restoring our own export', () => {
+  const file = [
+    'datetime,amount,name,category,note,transaction_id,entered',
+    '2026-09-01T10:00:00+02:00,-5.00,Shop,,,bank-1,imported',
+    '2026-09-02T10:00:00+02:00,-6.40,Blue Bottle,,,app-row,typed',
+  ].join('\n');
+
+  it('brings a typed row back as typed, under its own id', async () => {
+    const plan = await buildImportPlan(fakeDb([]), file);
+
+    expect(plan.rows.map((row) => [row.externalId, row.typed])).toEqual([
+      ['bank-1', false],
+      ['app-row', true],
+    ]);
+  });
+
+  it('skips a typed row whose id is already here, deleted or not', async () => {
+    const held = (deleted_at: number | null) => [
+      { external_id: null, merchant: 'Blue Bottle', amount_cents: -640, occurred_at: 1, id: 'app-row', deleted_at },
+    ];
+    for (const deleted of [null, 5]) {
+      const plan = await buildImportPlan(fakeDb(held(deleted)), file);
+      expect(plan.rows.map((row) => row.externalId)).toEqual(['bank-1']);
+      expect(plan.alreadyPresent).toBe(1);
+    }
+  });
+
+  it('leaves a restored typed row able to flag the bank line for the same purchase', async () => {
+    // What the restore above writes: no bank id, so it counts as typed.
+    const at = Date.parse('2026-09-02T10:00:00+02:00');
+    const db = fakeDb([{ external_id: null, merchant: 'Blue Bottle', amount_cents: -640, occurred_at: at, id: 'app-row', deleted_at: null }]);
+    const bank = ['datetime,amount,name,transaction_id', '2026-09-02T09:15:00+02:00,-6.40,BLUE BOTTLE COFFEE,tr-9'].join('\n');
+
+    const [row] = (await buildImportPlan(db, bank)).rows;
+
+    expect(row.duplicateOf).not.toBeNull();
   });
 });
 
@@ -179,6 +242,10 @@ describe('the import cutoff choice', () => {
     duplicateOf: null,
     skip: false,
     decided: false,
+    typed: false,
+    splitId: null,
+    splitIndex: null,
+    recurring: null,
     ...overrides,
   });
   const plan = (rows: ImportRow[], latestImportedAt: number | null): ImportPlan => ({

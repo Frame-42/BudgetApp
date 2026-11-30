@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Alert, Pressable, StyleSheet, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Amount, Card, Divider, Eyebrow, HeroCard, T } from '../components/primitives';
 import { ImportSheet } from '../components/ImportSheet';
@@ -12,6 +12,7 @@ import { figure } from '../format';
 import { makeStyles, radius, useTheme, type Appearance } from '../theme';
 import { useDevTools } from '../devtools/DevToolsContext';
 import { DevToolsPanel } from '../devtools/DevToolsPanel';
+import type { SyncState } from '../state/BudgetProvider';
 
 /** A settings row; `onPress` is what makes it tappable, and gives it a chevron. */
 type Row = { name: string; value: string; onPress?: () => void };
@@ -37,6 +38,11 @@ export function YouScreen({
   onCopySampleImport,
   openedFile,
   onOpenedFileDone,
+  sync,
+  onTurnOnSync,
+  onReplaceWithICloud,
+  onTurnOffSync,
+  onSyncNow,
 }: {
   data: YouData;
   categories: { id: string; name: string }[];
@@ -51,6 +57,11 @@ export function YouScreen({
   /** A CSV opened in Budget from another app; its presence opens the import. */
   openedFile: { name: string; text: string } | null;
   onOpenedFileDone: () => void;
+  sync: SyncState;
+  onTurnOnSync: () => Promise<'enabled' | 'remoteHasData'>;
+  onReplaceWithICloud: () => Promise<void>;
+  onTurnOffSync: () => Promise<void>;
+  onSyncNow: () => Promise<void>;
 }) {
   const styles = useStyles();
   const { w, fg } = useTheme();
@@ -80,6 +91,43 @@ export function YouScreen({
     },
   };
 
+  const failed = (title: string) => (problem: unknown) => {
+    tapWarn();
+    Alert.alert(title, problem instanceof Error ? problem.message : 'iCloud could not be reached.');
+  };
+
+  /* Turning sync on is the one tap here that can't simply be undone if this
+     iCloud account already holds another device's budget, so that case asks. */
+  const editSync = () => {
+    if (sync.busy) return;
+    tapSelect();
+    if (!sync.enabled) {
+      onTurnOnSync()
+        .then((outcome) => {
+          if (outcome !== 'remoteHasData') return;
+          Alert.alert(
+            'iCloud already has a budget',
+            'Another device has synced a budget to this iCloud account. Use it on this iPhone? Everything on this iPhone now will be replaced.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Use iCloud’s',
+                style: 'destructive',
+                onPress: () => onReplaceWithICloud().catch(failed('Couldn’t switch to iCloud')),
+              },
+            ],
+          );
+        })
+        .catch(failed('Couldn’t turn on iCloud sync'));
+      return;
+    }
+    Alert.alert('iCloud sync', sync.error ?? 'Your budget stays in step on every device signed in to this iCloud account.', [
+      { text: 'Sync now', onPress: () => onSyncNow() },
+      { text: 'Turn off', style: 'destructive', onPress: () => onTurnOffSync() },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+
   /* The toggle itself only exists in a __DEV__ build — same guarantee a real
      production bundle already had, just explicit now instead of implicit. */
   const rows: Row[] = [
@@ -88,6 +136,15 @@ export function YouScreen({
       value: setting.value,
       onPress: editors[setting.key],
     })),
+    ...(sync.available
+      ? [
+          {
+            name: 'iCloud sync',
+            value: !sync.enabled ? 'OFF' : sync.busy ? 'SYNCING' : sync.error ? 'RETRY' : 'ON',
+            onPress: editSync,
+          },
+        ]
+      : []),
     ...(__DEV__
       ? [
           {

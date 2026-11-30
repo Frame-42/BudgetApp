@@ -29,6 +29,8 @@ import { loadHome, type HomeData } from '../queries/home';
 import { loadYou, type YouData } from '../queries/you';
 import { loadAddOptions, type AddOptions } from '../queries/add';
 import { buildImportPlan, type ImportPlan } from '../import/plan';
+import { pendingCount } from '../sync/outbox';
+import { adoptRemote, disableSync, enableSync, isSyncEnabled, syncAvailable, syncNow } from '../sync/run';
 
 /** Set once the first run finishes. Local-only, so it never syncs away. */
 const ONBOARDED_KEY = 'onboarded_at';
@@ -45,8 +47,35 @@ export type Snapshot = {
   monthPicked: boolean;
 };
 
+/** iCloud, as the You screen shows it. Kept out of `Snapshot`: none of it is in the budget. */
+export type SyncState = {
+  /** False in Expo Go and on Android, which have no CloudKit bridge. */
+  available: boolean;
+  enabled: boolean;
+  busy: boolean;
+  /** The last cycle's failure, cleared by the next one that succeeds. */
+  error: string | null;
+};
+
+/** How long after a local write the push waits, so a burst of edits is one push. */
+const PUSH_DELAY_MS = 2000;
+
 type BudgetContextValue = {
   data: Snapshot | null;
+  sync: SyncState;
+  /**
+   * Resolves `'remoteHasData'` without changing anything when this iCloud
+   * account already holds another device's budget; `replaceWithICloud` is then
+   * the way on. See `sync/run.ts` for why the two aren't merged.
+   */
+  turnOnSync: () => Promise<'enabled' | 'remoteHasData'>;
+  /** Swaps this device's data for iCloud's, then keeps syncing. */
+  replaceWithICloud: () => Promise<void>;
+  turnOffSync: () => Promise<void>;
+  /** Pull, book, push, now. Failures land in `sync.error`, not in a throw. */
+  syncNow: () => Promise<void>;
+  /** Onboarding's way past itself: resolves false when iCloud holds nothing. */
+  restoreFromICloud: () => Promise<boolean>;
   /**
    * The Add screen's submit. `months` spreads it the way the edit sheet does;
    * a `cadence` makes it the first occurrence of a schedule that books the rest
@@ -106,7 +135,39 @@ const BudgetContext = createContext<BudgetContextValue | null>(null);
  */
 export function BudgetProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<Snapshot | null>(null);
+  const [sync, setSync] = useState<SyncState>({
+    available: syncAvailable,
+    enabled: false,
+    busy: false,
+    error: null,
+  });
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * One sync cycle, with its outcome on `sync`. It books due schedules between
+   * its pull and its push; a cycle that fails before getting there still books,
+   * so being offline never costs the rent.
+   */
+  const cycle = useCallback(async () => {
+    const db = await getDb();
+    if (!(await isSyncEnabled(db))) {
+      await bookDueRecurring(db);
+      return;
+    }
+    setSync((held) => ({ ...held, enabled: true, busy: true }));
+    try {
+      await syncNow(db);
+      setSync((held) => ({ ...held, busy: false, error: null }));
+    } catch (problem) {
+      setSync((held) => ({
+        ...held,
+        busy: false,
+        error: problem instanceof Error ? problem.message : 'iCloud sync failed.',
+      }));
+      await bookDueRecurring(db);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     const db = await getDb();
@@ -135,7 +196,11 @@ export function BudgetProvider({ children }: { children: React.ReactNode }) {
     /* Booked before the first load, so Home opens on a month that already holds
        the rent that went out while the app was closed. A failure here costs a
        late booking, never the app — the next foreground tries again. */
-    const book = () => getDb().then(bookDueRecurring).catch(() => 0);
+    const book = () => cycle().catch(() => undefined);
+    getDb()
+      .then(isSyncEnabled)
+      .then((enabled) => setSync((held) => ({ ...held, enabled })))
+      .catch(() => undefined);
     book().then(load);
     // No `load()` after the foreground pass: bookings are ordinary transaction
     // writes, which the change listener below already reports.
@@ -147,12 +212,68 @@ export function BudgetProvider({ children }: { children: React.ReactNode }) {
     const subscription = SQLite.addDatabaseChangeListener(() => {
       if (pending.current) clearTimeout(pending.current);
       pending.current = setTimeout(load, 60);
+      /* A local edit leaves an outbox entry; a pulled one doesn't (`sync/apply.ts`
+         trims them), which is what stops a pull from scheduling a push of itself. */
+      if (pushTimer.current) clearTimeout(pushTimer.current);
+      pushTimer.current = setTimeout(async () => {
+        const db = await getDb();
+        if ((await isSyncEnabled(db)) && (await pendingCount(db)) > 0) book();
+      }, PUSH_DELAY_MS);
     });
     return () => {
       if (pending.current) clearTimeout(pending.current);
+      if (pushTimer.current) clearTimeout(pushTimer.current);
       subscription.remove();
       foreground.remove();
     };
+  }, [load, cycle]);
+
+  /* The four below throw on failure rather than parking it in `sync.error`: each
+     is a tap the user is waiting on, and the screen says what went wrong. */
+  const turnOnSync = useCallback<BudgetContextValue['turnOnSync']>(async () => {
+    const db = await getDb();
+    setSync((held) => ({ ...held, busy: true }));
+    try {
+      const outcome = await enableSync(db);
+      setSync((held) => ({ ...held, enabled: outcome === 'enabled', error: null }));
+      return outcome;
+    } finally {
+      setSync((held) => ({ ...held, busy: false }));
+    }
+  }, []);
+
+  const replaceWithICloud = useCallback(async () => {
+    const db = await getDb();
+    setSync((held) => ({ ...held, busy: true }));
+    try {
+      await adoptRemote(db);
+      setSync((held) => ({ ...held, enabled: true, error: null }));
+      await load();
+    } finally {
+      setSync((held) => ({ ...held, busy: false }));
+    }
+  }, [load]);
+
+  const turnOffSync = useCallback(async () => {
+    const db = await getDb();
+    await disableSync(db);
+    setSync((held) => ({ ...held, enabled: false, error: null }));
+  }, []);
+
+  const restoreFromICloud = useCallback(async () => {
+    const db = await getDb();
+    setSync((held) => ({ ...held, busy: true }));
+    try {
+      if (!(await adoptRemote(db))) return false;
+      /* The budget was onboarded on the device that made it; this one adopts
+         that rather than asking the same questions again. */
+      await setMeta(db, ONBOARDED_KEY, String(Date.now()));
+      setSync((held) => ({ ...held, enabled: true, error: null }));
+      await load();
+      return true;
+    } finally {
+      setSync((held) => ({ ...held, busy: false }));
+    }
   }, [load]);
 
   const addExpense = useCallback<BudgetContextValue['addExpense']>(
@@ -246,8 +367,8 @@ export function BudgetProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   /**
-   * No explicit `load()` afterwards: this writes only transactions, so the
-   * change listener picks it up — unlike the flows that write `sync_meta`,
+   * No explicit `load()` afterwards: this writes only transactions and
+   * restored schedules, so the change listener picks it up — unlike the flows that write `sync_meta`,
    * which SQLite's listener does not report.
    */
   const runImport = useCallback(async (plan: ImportPlan) => {
@@ -296,6 +417,12 @@ export function BudgetProvider({ children }: { children: React.ReactNode }) {
     <BudgetContext.Provider
       value={{
         data,
+        sync,
+        turnOnSync,
+        replaceWithICloud,
+        turnOffSync,
+        syncNow: cycle,
+        restoreFromICloud,
         addExpense,
         updateExpense,
         removeExpense,

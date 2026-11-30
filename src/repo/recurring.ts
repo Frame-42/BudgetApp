@@ -13,6 +13,8 @@ export const createRecurring = (
     split_months = 1,
     ...values
   }: {
+    /** Only a restore names one: it keeps the id its exported occurrences point at. */
+    id?: string;
     label: string;
     amount_cents: number;
     next_due_at: number;
