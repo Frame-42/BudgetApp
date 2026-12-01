@@ -63,17 +63,25 @@ export function SpendScreen({
 
   /* Landing halfway down a list you never scrolled is the one way a hand-off
      from Trends reads as broken, so an outside aim goes back to the top. */
-  const listRef = useRef<SectionList<TransactionItem, { key: string; title: string }>>(null);
+  const listRef =
+    useRef<SectionList<TransactionItem, { key: string; title: string; year: string | null }>>(null);
   useEffect(() => {
     if (!feed.focusToken) return;
     listRef.current?.getScrollResponder()?.scrollTo({ y: 0, animated: false });
   }, [feed.focusToken]);
 
   const { filter, page, period, filtered } = feed;
-  const sections = useMemo(
-    () => page.groups.map((group) => ({ key: group.key, title: group.title, data: group.items })),
-    [page.groups],
-  );
+  /* Day headers carry no year ('Mon 3 Nov'), which a month or a span already
+     implies. All time doesn't, so there the first day of each year gets one. */
+  const sections = useMemo(() => {
+    let lastYear: number | null = null;
+    return page.groups.map((group) => {
+      const at = new Date(Number(group.key)).getFullYear();
+      const year = period.kind === 'all' && at !== lastYear ? String(at) : null;
+      lastYear = at;
+      return { key: group.key, title: group.title, year, data: group.items };
+    });
+  }, [page.groups, period.kind]);
 
   const heading = filtered
     ? 'Matching spend'
@@ -185,9 +193,16 @@ export function SpendScreen({
         keyExtractor={(item) => item.id}
         ListHeaderComponent={header}
         renderSectionHeader={({ section }) => (
-          <Eyebrow alpha={0.3} style={styles.dayHead}>
-            {section.title}
-          </Eyebrow>
+          <>
+            {section.year ? (
+              <T size={17} lineHeight={20} alpha={0.72} tracking={-0.01} style={styles.yearHead}>
+                {section.year}
+              </T>
+            ) : null}
+            <Eyebrow alpha={0.3} style={[styles.dayHead, section.year ? styles.dayUnderYear : null]}>
+              {section.title}
+            </Eyebrow>
+          </>
         )}
         renderItem={({ item, index, section }) => (
           <TransactionRow item={item} ruled={index < section.data.length - 1} onPress={open} />
@@ -311,6 +326,8 @@ const useStyles = makeStyles(({ w }) => ({
   chipRail: { marginHorizontal: -(GUTTER + 4) },
   chips: { gap: 8, paddingHorizontal: GUTTER + 4, paddingVertical: 2 },
   dayHead: { paddingTop: 16, paddingBottom: 10 },
+  yearHead: { paddingTop: 26 },
+  dayUnderYear: { paddingTop: 8 },
   empty: { padding: 22, gap: 10, marginTop: 18, alignItems: 'flex-start' },
   footer: { paddingTop: 18, textAlign: 'center' },
 }));
